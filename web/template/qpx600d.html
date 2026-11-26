@@ -1,0 +1,76 @@
+<!-- Default layout for a client widget -->
+<div class="panel panel-default">
+  <!-- Title bar with connection and hardware connection status flags -->
+  <div class="panel-heading">
+    <h3 class="panel-title">
+      <span class="monitor-client-title" style="margin-right: 0.5em">{{> params.description }}</span>
+      <span class="monitor-client-connstatus label label-default" style="margin-right: 0.5em"></span>
+      <span class="monitor-client-hwstatus label label-default" style="margin-right: 0.5em" ></span>
+    </h3>
+  </div>
+  <!-- Main body, hidden when disconnected -->
+  <ul class="monitor-client-body list-group hide">
+    <!-- Progress bar -->
+    <li class="monitor-client-progressdiv list-group-item progress hide" style="margin: 0; padding: 0">
+      <div class="monitor-client-progress progress-bar" style="width: 0%">
+      </div>
+    </li>
+
+    <li class="list-group-item clearfix" style="padding: 5px">
+      <!-- Output 1 -->
+      <img src="/monitor/plot/{{> ~root.params.name }}/current" class="monitor-plot-{{> ~root.params.name }}-current img pull-right" width="40%"/>
+      <img src="/monitor/plot/{{> ~root.params.name }}/voltage" class="monitor-plot-{{> ~root.params.name }}-voltage img pull-right" width="40%"/>
+      {{for ~list('VSet1', 'V1', 'ILim1', 'I1', 'OVP1', 'OCP1') itemVar="~prefix" }}
+        <div>
+           {{if ~prefix == 'VSet1'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut1 == 0) ? 'label label-default' : 'label label-success'} {:(~root.status.VSet1)+'V'}"></span>
+            {{else ~prefix == 'V1'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut1 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.V1)+'V'}"></span>
+            {{else ~prefix == 'ILim1'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut1 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.ILim1)+'A'}"></span>
+            {{else ~prefix == 'I1'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut1 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.I1)+'A'}"></span>
+            {{else}}
+                {{: ~prefix }}: {{status ~prefix /}}
+            {{/if}}
+        </div>
+      {{/for}}
+
+     <br>
+
+     <button class="btn btn-danger monitor-button" data-command="send qpx600d engage1" data-link="disabled{: status.VOut1 == 1}">Output 1 ON</button>
+     <button class="btn btn-danger monitor-button" data-command="send qpx600d disengage1" data-link="disabled{: status.VOut1 == 0}">Output 1 OFF</button>
+
+     </li>
+
+     <li class="list-group-item clearfix" style="padding: 5px">
+      <!-- Output 2 -->
+      {{for ~list('VSet2', 'V2', 'ILim2', 'I2', 'OVP2', 'OCP2') itemVar="~prefix" }}
+        <div>
+           {{if ~prefix == 'VSet2'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut2 == 0) ? 'label label-default' : 'label label-success'} {:(~root.status.VSet2)+'V'}"></span>
+            {{else ~prefix == 'V2'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut2 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.V2)+'V'}"></span>
+            {{else ~prefix == 'ILim2'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut2 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.ILim2)+'A'}"></span>
+            {{else ~prefix == 'I2'}}
+                {{: ~prefix }}: <span data-link="class{: (~root.status.VOut2 == 0) ? 'label label-default' : 'label label-success' } {:(~root.status.I2)+'A'}"></span>
+            {{else}}
+                {{: ~prefix }}: {{status ~prefix /}}
+            {{/if}}
+        </div>
+      {{/for}}
+
+     <br>
+
+     <button class="btn btn-danger monitor-button" data-command="send qpx600d engage2" data-link="disabled{: status.VOut2 == 1}">Output 2 ON</button>
+     <button class="btn btn-danger monitor-button" data-command="send qpx600d disengage2" data-link="disabled{: status.VOut2 == 0}">Output 2 OFF</button>
+
+     </li>
+
+      <li class="list-group-item" style="padding: 5px">
+    </li>
+
+  </ul>
+
+</div>
