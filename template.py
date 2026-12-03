@@ -388,7 +388,7 @@ class PIDController:
         if not obj["qpx600d_connected"]:
             return
 
-        temperature = obj["monitor_status"].get("fast.camera_temperature")
+        temperature = obj["monitor_status"].get("fast.temperature")
         if temperature is None:
             print("PIDController: no fast.camera_temperature yet, skipping")
             return
