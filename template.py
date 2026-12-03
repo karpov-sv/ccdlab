@@ -35,9 +35,10 @@ Every PID parameter is meant to be configured at run time through this
 daemon's own protocol, not hardcoded - command-line options only supply
 their initial values:
 
-  - 'set_setpoint <value>'      - target fast.camera_temperature, degrees C
+  - 'set_setpoint <value>'       - target fast.camera_temperature, degrees C
   - 'set_tunings <kp> <ki> <kd>' - PID gains
-  - 'set_period <seconds>'      - loop period
+  - 'set_period <seconds>'       - loop period
+  - 'set_ff_tau <seconds>'       - feedforward lowpass filter time constant
 
 Copy this file and adapt processMessage()/PIDController.run() to build a
 concrete daemon - e.g. a different process variable, a different qpx600d
@@ -46,6 +47,7 @@ configure() time so the PID loop itself can never command an unsafe
 voltage).
 """
 
+import math
 import re
 
 from daemon import SimpleFactory, SimpleProtocol, catch
@@ -58,6 +60,7 @@ RE_SET_SETPOINT = re.compile(r"\:?SET_SETPOINT\s+(?P<val>-?\d+\.?\d*)\b")
 RE_SET_TUNINGS = re.compile(
     r"\:?SET_TUNINGS\s+(?P<kp>-?\d+\.?\d*)\s+(?P<ki>-?\d+\.?\d*)\s+(?P<kd>-?\d+\.?\d*)\b"
 )
+RE_SET_FF_TAU = re.compile(r"\:?SET_FF_TAU\s+(?P<val>\d+\.?\d*)\b")
 
 
 class DaemonProtocol(SimpleProtocol):
@@ -80,8 +83,9 @@ class DaemonProtocol(SimpleProtocol):
             self.message(
                 "status qpx600d_connected=%s monitor_connected=%s "
                 "pid_channel=%s pid_period=%g pid_setpoint=%g "
-                "pid_kp=%g pid_ki=%g pid_kd=%g "
-                "pid_temperature=%s pid_output_current=%s %s %s"
+                "pid_kp=%g pid_ki=%g pid_kd=%g pid_ff_tau=%g "
+                "pid_temperature=%s pid_feedback_current=%s "
+                "pid_feedforward_current=%s pid_output_current=%s %s %s"
                 % (
                     obj["qpx600d_connected"],
                     obj["monitor_connected"],
@@ -91,7 +95,10 @@ class DaemonProtocol(SimpleProtocol):
                     kp,
                     ki,
                     kd,
+                    pid.ff_filter.tau,
                     obj["pid_temperature"],
+                    obj["pid_feedback_current"],
+                    obj["pid_feedforward_current"],
                     obj["pid_output_current"],
                     " ".join(
                         "qpx600d.%s=%s" % (k, v)
@@ -124,6 +131,12 @@ class DaemonProtocol(SimpleProtocol):
                 float(match.group("kd")),
             )
             self.message("tunings=%g,%g,%g" % obj["pid"].pid.tunings)
+            return
+
+        match = RE_SET_FF_TAU.match(STRING)
+        if match:
+            obj["pid"].set_ff_tau(float(match.group("val")))
+            self.message("ff_tau=%g" % obj["pid"].ff_filter.tau)
             return
 
         # Anything else is forwarded straight to qpx600d, so this daemon's
@@ -208,10 +221,9 @@ class MonitorPeerProtocol(SimpleProtocol):
     has no direct protocol of its own to connect to (see module docstring).
     Polls the hub's aggregated status at _refresh interval and keeps the
     latest reply - a flat dict of dotted keys such as
-    'fast.camera_temperature' (it will also contain 'qpx600d.*' duplicating
-    obj['qpx600d_status'], since
-    the hub polls qpx600d too; that's harmless, just redundant) - in
-    obj['monitor_status'].
+    'fast.camera_temperature' and 'fast.fps' (it will also contain
+    'qpx600d.*' duplicating obj['qpx600d_status'], since the hub polls
+    qpx600d too; that's harmless, just redundant) - in obj['monitor_status'].
     """
 
     _debug = False  # Display all traffic for debug purposes
@@ -239,6 +251,31 @@ class MonitorPeerProtocol(SimpleProtocol):
         self.message("get_status")
 
 
+class LowPassFilter:
+    """
+    First-order (exponential) lowpass filter, parameterized by a time
+    constant rather than a fixed per-step alpha, so it stays correct even
+    if the caller's sampling period changes at runtime (e.g. via
+    'set_period').
+    """
+
+    def __init__(self, tau, initial=None):
+        self.tau = tau
+        self.value = initial
+
+    def update(self, raw, dt):
+        if self.value is None:
+            # Jump straight to the first real value instead of ramping up
+            # from an arbitrary starting point.
+            self.value = raw
+        elif self.tau <= 0 or dt <= 0:
+            self.value = raw
+        else:
+            alpha = 1.0 - math.exp(-dt / self.tau)
+            self.value += alpha * (raw - self.value)
+        return self.value
+
+
 class PIDController:
     """
     The part of the template that actually does something: every `period`
@@ -251,7 +288,8 @@ class PIDController:
     All three gains, the setpoint and the period are "PID parameters" in
     the sense of the module docstring: they have command-line defaults
     (see __main__) but are meant to be changed at run time via
-    DaemonProtocol's 'set_setpoint'/'set_tunings'/'set_period' commands,
+    DaemonProtocol's 'set_setpoint'/'set_tunings'/'set_period'/'set_ff_tau'
+    commands,
     not hardcoded.
 
     Note on sign: simple_pid computes error = setpoint - measurement and
@@ -261,6 +299,25 @@ class PIDController:
     positive gains the loop would run backwards: it would drive the
     current to its *minimum* while the camera is too warm (error very
     negative) instead of to its maximum.
+
+    Feedforward: get_idle_current(setpoint) and get_fps_current(fps)
+    predict the steady-state current a given (setpoint, fps) combination
+    needs, from a calibration done ahead of time. Adding their sum to the
+    PID's feedback term means the feedback only has to correct for the
+    *error* in that prediction, instead of having to integrate its way up
+    to the right current from scratch every time the setpoint or fps
+    changes - much faster settling, less overshoot. Since fps can change
+    abruptly (e.g. the camera is reconfigured) and we don't want that to
+    show up as a current step, the raw feedforward is smoothed through
+    `ff_filter` (a LowPassFilter with time constant `ff_tau`) before use.
+
+    Rather than computing feedback + feedforward and clamping the sum
+    afterwards, the feedforward is folded into the PID's own
+    output_limits each cycle: pid.output_limits = (I_MIN - ff, I_MAX - ff).
+    That way simple_pid's internal saturation/anti-windup logic is always
+    working against the limits that are actually correct for the
+    feedback-only term, so feedback + ff lands in [I_MIN, I_MAX] exactly,
+    with no separate clamping step and no windup mismatch.
     """
 
     def __init__(
@@ -273,15 +330,19 @@ class PIDController:
         kd=0.0,
         output_limits=(0.0, 5.0),
         period=5.0,
+        ff_tau=30.0,
     ):
         self.object = obj
         self.channel = channel
         self.period = period
+        self.current_min, self.current_max = output_limits
 
         self.pid = PID(kp, ki, kd, setpoint=setpoint, output_limits=output_limits)
         # We drive the PID ourselves at our own `period`, rather than
         # letting it gate itself against a separate internal sample_time.
         self.pid.sample_time = None
+
+        self.ff_filter = LowPassFilter(ff_tau)
 
         self._looping_call = LoopingCall(self.run)
 
@@ -295,6 +356,9 @@ class PIDController:
     def set_tunings(self, kp, ki, kd):
         self.pid.tunings = (kp, ki, kd)
 
+    def set_ff_tau(self, tau):
+        self.ff_filter.tau = tau
+
     def start(self):
         self._looping_call.start(self.period, now=False)
 
@@ -303,6 +367,20 @@ class PIDController:
         if self._looping_call.running:
             self._looping_call.stop()
         self._looping_call.start(self.period, now=False)
+
+    @staticmethod
+    def get_idle_current(setpoint):
+        """Steady-state current (A) needed at `setpoint` with the camera idle (0 fps), from calibration"""
+        return (
+            4.4674936589324865
+            + -0.19268292072093915 * setpoint
+            + 0.002002264931486991 * setpoint**2
+        )
+
+    @staticmethod
+    def get_fps_current(fps):
+        """Extra steady-state current (A) needed on top of the idle current for a given frame rate, from calibration"""
+        return 0.1365829952860742 * fps
 
     @catch
     def run(self):
@@ -323,9 +401,28 @@ class PIDController:
             )
             return
 
-        current = self.pid(temperature)
+        fps_raw = obj["monitor_status"].get("fast.fps")
+        try:
+            fps = float(fps_raw) if fps_raw is not None else 0.0
+        except ValueError:
+            print("PIDController: cannot parse fast.fps=%r, using 0" % fps_raw)
+            fps = 0.0
+
+        ff_raw = self.get_idle_current(self.setpoint) + self.get_fps_current(fps)
+        feedforward = self.ff_filter.update(ff_raw, self.period)
+
+        # Shift the feedback's own output_limits by the feedforward so its
+        # internal clamping/anti-windup reasons about the right bounds.
+        self.pid.output_limits = (
+            self.current_min - feedforward,
+            self.current_max - feedforward,
+        )
+        feedback = self.pid(temperature)
+        current = feedback + feedforward
 
         obj["pid_temperature"] = temperature
+        obj["pid_feedback_current"] = feedback
+        obj["pid_feedforward_current"] = feedforward
         obj["pid_output_current"] = current
 
         obj["qpx600d"].messageAll("I%s %g" % (self.channel, current), type="qpx600d")
@@ -439,7 +536,7 @@ if __name__ == "__main__":
         action="store",
         dest="kp",
         type="float",
-        default=-0.2,
+        default=-0.1,
     )
     parser.add_option(
         "--ki",
@@ -448,7 +545,7 @@ if __name__ == "__main__":
         action="store",
         dest="ki",
         type="float",
-        default=-0.001,
+        default=-0.0007407407407407408,
     )
     parser.add_option(
         "--kd",
@@ -457,6 +554,15 @@ if __name__ == "__main__":
         dest="kd",
         type="float",
         default=0.0,
+    )
+    parser.add_option(
+        "--ff-tau",
+        help="Initial feedforward lowpass filter time constant, seconds "
+        "(change at run time with 'set_ff_tau <seconds>')",
+        action="store",
+        dest="ff_tau",
+        type="float",
+        default=10.0,
     )
     parser.add_option(
         "--monitor-host",
@@ -487,7 +593,7 @@ if __name__ == "__main__":
         action="store",
         dest="period",
         type="float",
-        default=5.0,
+        default=1.0,
     )
     parser.add_option(
         "-D", "--debug", help="Debug mode", action="store_true", dest="debug"
@@ -502,6 +608,8 @@ if __name__ == "__main__":
         "monitor_connected": 0,
         "monitor_status": {},
         "pid_temperature": None,
+        "pid_feedback_current": None,
+        "pid_feedforward_current": None,
         "pid_output_current": None,
     }
 
@@ -534,6 +642,7 @@ if __name__ == "__main__":
         kd=options.kd,
         output_limits=(options.current_min, options.current_max),
         period=options.period,
+        ff_tau=options.ff_tau,
     )
     obj["pid"] = pid
 
